@@ -12,6 +12,17 @@ class openai_tags_review_page
         return $request === 'tag-review';
     }
 
+    function suggest_requests()
+        {
+                return array(
+                        array(
+                                'title' => 'Tag Review',
+                                'request' => 'tag-review',
+                                'nav' => 'footer',
+                        ),
+                );
+    }
+
     public function process_request($request)
     {
         if (qa_get_logged_in_level() < QA_USER_LEVEL_ADMIN) {
