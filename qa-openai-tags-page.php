@@ -62,11 +62,7 @@ class openai_tags_review_page
             $tags = qa_post_text('suggested_tags');
 
             if (isset($_POST['approve'])) {
-                // Update the original post's tags
-                qa_db_query_sub(
-                    'UPDATE ^posts SET tags=$ WHERE postid=#',
-                    $tags, $postid
-                );
+                qa_post_set_content($postid, null, null, null, qa_tagstring_to_tags($tags), null, null, qa_get_logged_in_userid());
                 qa_db_query_sub(
                     'UPDATE ^tag_suggestions SET status="approved", suggested_tags=$ WHERE id=#',
                     $tags, $id
