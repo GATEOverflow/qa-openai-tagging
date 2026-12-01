@@ -32,6 +32,29 @@ class openai_tags_review_page
      * Applies one decision to a suggestion. 'add' / 'remove' apply part of the change and keep the
      * suggestion pending while the rest is undecided; 'all' applies the (edited) tag list; 'reject' closes it.
      */
+    private function filterSql($filter, $tagFilter)
+    {
+        $where = '';
+        $args = [];
+        if ($filter === 'untagged') {
+            $where = " AND (b.tags IS NULL OR b.tags = '')";
+        } elseif ($tagFilter !== '') {
+            $where = ' AND FIND_IN_SET($, b.tags)';
+            $args[] = $tagFilter;
+        }
+        $sql = 'FROM ^tag_suggestions a
+             JOIN (SELECT postid, MAX(id) AS id, COUNT(*) AS n FROM ^tag_suggestions WHERE status IS NULL GROUP BY postid) c ON c.id = a.id
+             JOIN ^posts b ON b.postid = a.postid
+             WHERE b.type = \'Q\' AND b.closedbyid IS NULL' . $where;
+        return [$sql, $args];
+    }
+
+    private function pendingIds($filter, $tagFilter)
+    {
+        [$sql, $args] = $this->filterSql($filter, $tagFilter);
+        return qa_db_read_all_values(qa_db_query_sub('SELECT a.id ' . $sql, ...$args));
+    }
+
     private function applyAction($id, $action, $editedTags = null)
     {
         $row = qa_db_read_one_assoc(qa_db_query_sub(
@@ -47,6 +70,17 @@ class openai_tags_review_page
 
         if ($action === 'reject') {
             qa_db_query_sub('UPDATE ^tag_suggestions SET status="rejected" WHERE postid=# AND status IS NULL', $postid);
+            return;
+        }
+
+        if ($action === 'norem') {
+            // drop the removals from the suggestion; additions stay pending
+            $kept = array_values(array_unique(array_merge($cur, array_diff($sug, $cur))));
+            if (!array_diff($kept, $cur)) {
+                qa_db_query_sub('UPDATE ^tag_suggestions SET status="rejected" WHERE id=#', $id);
+            } else {
+                qa_db_query_sub('UPDATE ^tag_suggestions SET suggested_tags=$ WHERE id=#', implode(',', $kept), $id);
+            }
             return;
         }
 
@@ -99,29 +133,21 @@ class openai_tags_review_page
             if ($rowAction) {
                 $id = (int)key($rowAction);
                 $this->applyAction($id, (string)current($rowAction), isset($edited[$id]) ? (string)$edited[$id] : null);
-            } elseif (in_array($bulk = qa_post_text('bulk'), ['add', 'remove', 'all', 'reject'], true)) {
+            } elseif (in_array($bulk = qa_post_text('bulk'), ['add', 'remove', 'all', 'reject', 'norem'], true)) {
                 foreach ((array)($_POST['sel'] ?? []) as $id) {
                     $id = (int)$id;
                     $this->applyAction($id, $bulk, isset($edited[$id]) ? (string)$edited[$id] : null);
+                }
+            } elseif (qa_post_text('norem_all')) {
+                foreach ($this->pendingIds($filter, $tagFilter) as $id) {
+                    $this->applyAction((int)$id, 'norem');
                 }
             }
             qa_redirect('tag-review', array_diff_key($params, ['start' => 1]) + ($start ? ['start' => $start] : []));
         }
 
-        $where = '';
-        $args = [];
-        if ($filter === 'untagged') {
-            $where = " AND (b.tags IS NULL OR b.tags = '')";
-        } elseif ($tagFilter !== '') {
-            $where = ' AND FIND_IN_SET($, b.tags)';
-            $args[] = $tagFilter;
-        }
-
         // Latest pending suggestion per question
-        $baseSql = 'FROM ^tag_suggestions a
-             JOIN (SELECT postid, MAX(id) AS id, COUNT(*) AS n FROM ^tag_suggestions WHERE status IS NULL GROUP BY postid) c ON c.id = a.id
-             JOIN ^posts b ON b.postid = a.postid
-             WHERE b.type = \'Q\' AND b.closedbyid IS NULL' . $where;
+        [$baseSql, $args] = $this->filterSql($filter, $tagFilter);
         $total = (int)qa_db_read_one_value(qa_db_query_sub('SELECT COUNT(*) ' . $baseSql, ...$args));
         $results = qa_db_read_all_assoc(qa_db_query_sub(
             'SELECT a.id, a.suggested_tags, b.title, b.tags, a.postid, c.n ' . $baseSql . ' ORDER BY a.created DESC LIMIT #,#',
@@ -179,8 +205,11 @@ html[data-theme="dark"] .tr-wrap{--tr-text:#e0e0e0;--tr-muted:#9e9e9e;--tr-borde
         $html .= '<div class="tr-bar"><span>Selected:</span>'
             . '<button type="submit" name="bulk" value="add" class="tr-btn tr-btn-add" onclick="return trSel()">Approve additions</button>'
             . '<button type="submit" name="bulk" value="remove" class="tr-btn tr-btn-del" onclick="return trSel()">Approve removals</button>'
+            . '<button type="submit" name="bulk" value="norem" class="tr-btn" onclick="return trSel()" title="Discard the removals, keep the additions pending">Reject removals</button>'
             . '<button type="submit" name="bulk" value="all" class="tr-btn tr-btn-all" onclick="return trSel()">Approve all</button>'
-            . '<button type="submit" name="bulk" value="reject" class="tr-btn tr-btn-no" onclick="return trSel()">Reject</button></div>';
+            . '<button type="submit" name="bulk" value="reject" class="tr-btn tr-btn-no" onclick="return trSel()">Reject</button>'
+            . '<span class="tr-muted" style="margin-left:auto">All ' . $total . ' in this view:</span>'
+            . '<button type="submit" name="norem_all" value="1" class="tr-btn" onclick="return confirm(\'Discard all tag removals in the ' . $total . ' pending suggestion(s) of this view? Additions stay pending.\')">Reject all removals</button></div>';
 
         $html .= '<table class="tr-table">';
         $html .= '<tr><th class="tr-col-sel"><input type="checkbox" title="Select all on this page" onclick="document.querySelectorAll(\'.tr-sel\').forEach(function(c){c.checked=this.checked},this)"></th>'
@@ -210,7 +239,8 @@ html[data-theme="dark"] .tr-wrap{--tr-text:#e0e0e0;--tr-muted:#9e9e9e;--tr-borde
                 $buttons .= '<button type="submit" name="act[' . $id . ']" value="add" class="tr-btn tr-btn-add">Add +' . count($added) . '</button>';
             }
             if ($removed) {
-                $buttons .= '<button type="submit" name="act[' . $id . ']" value="remove" class="tr-btn tr-btn-del">Remove &minus;' . count($removed) . '</button>';
+                $buttons .= '<button type="submit" name="act[' . $id . ']" value="remove" class="tr-btn tr-btn-del">Remove &minus;' . count($removed) . '</button>'
+                    . '<button type="submit" name="act[' . $id . ']" value="norem" class="tr-btn" title="Discard the removals, keep the additions pending">Keep tags</button>';
             }
             $buttons .= '<button type="submit" name="act[' . $id . ']" value="all" class="tr-btn tr-btn-all" title="Set the tags to the edited list above">Apply edited</button>'
                 . '<button type="submit" name="act[' . $id . ']" value="reject" class="tr-btn tr-btn-no">Reject</button>';
