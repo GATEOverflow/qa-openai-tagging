@@ -155,8 +155,8 @@ class openai_tags_review_page
         ));
 
         $html = '<style>
-.tr-wrap{--tr-text:#212121;--tr-muted:#757575;--tr-border:#e0e0e0;--tr-head:#f5f5f5;--tr-hover:#fafafa;--tr-link:#1565c0;--tr-input:#fff;--tr-chip:#eeeeee;--tr-add:#1b5e20;--tr-add-bg:#e8f5e9;--tr-del:#b71c1c;--tr-del-bg:#ffebee;color:var(--tr-text)}
-html[data-theme="dark"] .tr-wrap{--tr-text:#e0e0e0;--tr-muted:#9e9e9e;--tr-border:#444;--tr-head:#2a2a2a;--tr-hover:#252525;--tr-link:#64b5f6;--tr-input:#1e1e1e;--tr-chip:#333;--tr-add:#81c784;--tr-add-bg:#1b3a24;--tr-del:#ef9a9a;--tr-del-bg:#3a1c1c}
+.tr-wrap{--tr-text:#212121;--tr-muted:#757575;--tr-border:#e0e0e0;--tr-head:#f5f5f5;--tr-hover:#fafafa;--tr-link:#1565c0;--tr-input:#fff;--tr-chip:#eeeeee;--tr-add:#1b5e20;--tr-add-bg:#e8f5e9;--tr-del:#b71c1c;--tr-del-bg:#ffebee;--tr-new:#e65100;--tr-new-bg:#fff3e0;color:var(--tr-text)}
+html[data-theme="dark"] .tr-wrap{--tr-text:#e0e0e0;--tr-muted:#9e9e9e;--tr-border:#444;--tr-head:#2a2a2a;--tr-hover:#252525;--tr-link:#64b5f6;--tr-input:#1e1e1e;--tr-chip:#333;--tr-add:#81c784;--tr-add-bg:#1b3a24;--tr-del:#ef9a9a;--tr-del-bg:#3a1c1c;--tr-new:#ffb74d;--tr-new-bg:#3e2700}
 .tr-wrap a{color:var(--tr-link)}
 .tr-bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:0 0 10px;font-size:13px}
 .tr-bar input[type=text],.tr-wrap td input[type=text]{box-sizing:border-box;padding:5px 8px;border:1px solid var(--tr-border);border-radius:4px;background:var(--tr-input);color:var(--tr-text);font-size:12.5px}
@@ -170,6 +170,8 @@ html[data-theme="dark"] .tr-wrap{--tr-text:#e0e0e0;--tr-muted:#9e9e9e;--tr-borde
 .tr-chip{display:inline-block;padding:1px 8px;margin:0 4px 4px 0;border-radius:10px;font-size:12px;background:var(--tr-chip)}
 .tr-add{background:var(--tr-add-bg);color:var(--tr-add)}
 .tr-add::before{content:"+ "}
+.tr-new{background:var(--tr-new-bg);color:var(--tr-new);border:1px dashed var(--tr-new)}
+.tr-new::before{content:"+ new: "}
 .tr-del{background:var(--tr-del-bg);color:var(--tr-del);text-decoration:line-through}
 .tr-same{color:var(--tr-muted)}
 .tr-wrap td input[type=text]{width:100%;margin:4px 0 6px}
@@ -195,7 +197,7 @@ html[data-theme="dark"] .tr-wrap{--tr-text:#e0e0e0;--tr-muted:#9e9e9e;--tr-borde
         $html .= '<button type="submit" class="tr-btn">Filter</button>';
         $html .= '<span class="tr-muted">' . $total . ' question(s) with pending suggestions'
             . ($total > $pageSize ? ' &middot; showing ' . ($start + 1) . '&ndash;' . min($total, $start + $pageSize) : '') . '</span>';
-        $html .= '<span class="tr-muted"><span class="tr-chip tr-add">added</span><span class="tr-chip tr-del">removed</span><span class="tr-chip tr-same">unchanged</span></span>';
+        $html .= '<span class="tr-muted"><span class="tr-chip tr-add">added</span><span class="tr-chip tr-new" title="Tag not used on this site yet">tag</span><span class="tr-chip tr-del">removed</span><span class="tr-chip tr-same">unchanged</span></span>';
         $html .= '</form>';
 
         $html .= '<form method="post" action="' . qa_path_html('tag-review', $params) . '">';
@@ -215,6 +217,15 @@ html[data-theme="dark"] .tr-wrap{--tr-text:#e0e0e0;--tr-muted:#9e9e9e;--tr-borde
         $html .= '<tr><th class="tr-col-sel"><input type="checkbox" title="Select all on this page" onclick="document.querySelectorAll(\'.tr-sel\').forEach(function(c){c.checked=this.checked},this)"></th>'
             . '<th class="tr-col-id">Post</th><th class="tr-col-title">Title</th><th>Change</th></tr>';
 
+        // tags already in use on the site, to flag brand-new suggestions
+        $suggestedWords = [];
+        foreach ($results as $row) {
+            foreach (self::splitTags($row['suggested_tags']) as $t) $suggestedWords[$t] = true;
+        }
+        $existingWords = $suggestedWords ? array_flip(qa_db_read_all_values(qa_db_query_sub(
+            'SELECT word FROM ^words WHERE tagcount > 0 AND word IN ($)', array_keys($suggestedWords)
+        ))) : [];
+
         foreach ($results as $row) {
             $id = (int)$row['id'];
             $postid = (int)$row['postid'];
@@ -225,7 +236,8 @@ html[data-theme="dark"] .tr-wrap{--tr-text:#e0e0e0;--tr-muted:#9e9e9e;--tr-borde
 
             $chips = '';
             foreach ($sug as $t) {
-                $chips .= '<span class="tr-chip ' . (in_array($t, $cur, true) ? 'tr-same' : 'tr-add') . '">' . qa_html($t) . '</span>';
+                $cls = in_array($t, $cur, true) ? 'tr-same' : (isset($existingWords[$t]) ? 'tr-add' : 'tr-new');
+                $chips .= '<span class="tr-chip ' . $cls . '"' . ($cls === 'tr-new' ? ' title="Tag not used on this site yet"' : '') . '>' . qa_html($t) . '</span>';
             }
             foreach ($removed as $t) {
                 $chips .= '<span class="tr-chip tr-del">' . qa_html($t) . '</span>';
