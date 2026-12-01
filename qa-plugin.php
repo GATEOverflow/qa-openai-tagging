@@ -15,6 +15,14 @@ qa_register_plugin_module(
 	'OpenAI Tag Review Page'
 );
 
+/** Exam, paper, year or coaching/test-series tags: these are set by importers, never suggested by AI. */
+function qa_tag_review_is_exam_tag($tag) {
+	$tag = strtolower(trim($tag));
+	if (preg_match('/(19|20)\d\d/', $tag)) return true;
+	if (preg_match('/^(gate|cat|isro|tifr|ugc-?net|nta-?net|nielit|barc|drdo|isi|cmi|ese|ies|jam|jest|xat|iift|snap|nmat|cmat|upsc|ssc|gre|gmat)(-?(cse?|ece?|it|ec|ee|me|ce|ch|bt|in|xe|es|da|math|maths|mma|mcs|pcb|set\d*|paper\d*|\d+))*$/', $tag)) return true;
+	return (bool)preg_match('/test-?series|mock|goclasses|^go-|zeal|made-?easy|^ace-|gradeup|testbook|unacademy|usermod|usergate|memorybased|pyq|previous-year|phd-test|written-test|non-gate|out-of-gate|gatebook|testsby|_test_|-test-\\d|chase-test|samplepaper|^user[a-z]|gateforum/', $tag);
+}
+
 function get_usable_tags() {
 	$tags = qa_book_get('book_plugin_specialtags',true);
 	$tags1 = explode(",", $tags);
@@ -24,9 +32,7 @@ function get_usable_tags() {
 	$out = array_diff($ctags, $tags1, $tags2);
 	// Exclude any tags containing certain substrings
 	$out = array_filter($out, function($tag) {
-		return strpos($tag, 'goclasses') === false &&
-			strpos($tag, 'go-') === false &&
-			strpos($tag, 'test-series') === false;
+		return !qa_tag_review_is_exam_tag($tag);
 	});
 	return $out;
 }
@@ -50,13 +56,14 @@ function qa_tag_review_call_openai($post_data, $is_category=null, $allow_new_tag
 	}
 	$query = "select distinct tags from ^categories where categoryid not in (select parentid from ^categories where parentid is not null) ";
 	$cat_tags = qa_db_read_all_values(qa_db_query_sub($query));
+	$cat_tags = array_filter($cat_tags, function ($t) { return !qa_tag_review_is_exam_tag($t); });
 	$cat_tags_i = implode(",", $cat_tags);
 
 	$prompt = "Question:\nTitle: $title\n Full Text: $content\nCurrent Tags: " . $tags;
 	$data = [
 		"model" => qa_opt('openai_model'),
 		"messages" => [
-			["role" => "system", "content" => "You are a helpful assistant who suggests appropriate comma separated tags for Q&A posts. $prompt_text Try to include one from these tags if applicable: $cat_tags_i. Do not include any preceding #"],
+			["role" => "system", "content" => "You are a helpful assistant who suggests appropriate comma separated topic tags for Q&A posts. Never suggest exam, paper, year, test-series or coaching tags (like gate2024, cat2019, isro2018). $prompt_text Try to include one from these tags if applicable: $cat_tags_i. Do not include any preceding #"],
 			["role" => "user", "content" => $prompt]
 		]
 	];
@@ -98,6 +105,11 @@ function qa_tag_review_call_openai($post_data, $is_category=null, $allow_new_tag
 		$tags = array_filter(array_map(function ($t) {
 			return trim(ltrim(trim($t), '#'));
 		}, explode(',', $content)), 'strlen');
+		// keep exam/paper tags only if the question already had them
+		$existing = array_map('trim', explode(',', strtolower((string)$post_data['tags'])));
+		$tags = array_filter($tags, function ($t) use ($existing) {
+			return !qa_tag_review_is_exam_tag($t) || in_array(strtolower($t), $existing, true);
+		});
 		return implode(',', array_unique($tags));
 	}
 
