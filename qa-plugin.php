@@ -110,8 +110,30 @@ function qa_tag_review_call_openai($post_data, $is_category=null, $allow_new_tag
 		$tags = array_filter($tags, function ($t) use ($existing) {
 			return !qa_tag_review_is_exam_tag($t) || in_array(strtolower($t), $existing, true);
 		});
-		return implode(',', array_unique($tags));
+		return implode(',', qa_tag_review_normalize($tags));
 	}
 
 	return null;
+}
+
+/** Lowercases, applies the site's tag renames (tagging-tools synonyms) and dedupes. */
+function qa_tag_review_normalize(array $tags) {
+	static $map = null;
+	if ($map === null) {
+		$map = [];
+		$table = qa_db_add_table_prefix('tag_synonyms');
+		if (qa_db_read_one_value(qa_db_query_sub('SHOW TABLES LIKE $', $table), true)) {
+			foreach (qa_db_read_all_assoc(qa_db_query_sub('SELECT synonym, tag FROM ^tag_synonyms')) as $r)
+				$map[strtolower($r['synonym'])] = strtolower($r['tag']);
+		}
+	}
+	$out = [];
+	foreach ($tags as $t) {
+		$t = strtolower(trim($t));
+		for ($i = 0; $i < 5 && isset($map[$t]) && $map[$t] !== $t; $i++)
+			$t = $map[$t];
+		if ($t !== '')
+			$out[] = $t;
+	}
+	return array_values(array_unique($out));
 }

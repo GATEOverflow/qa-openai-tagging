@@ -25,7 +25,7 @@ class openai_tags_review_page
 
     private static function splitTags($s)
     {
-        return array_values(array_unique(array_filter(array_map('trim', explode(',', (string)$s)), 'strlen')));
+        return qa_tag_review_normalize(explode(',', (string)$s));
     }
 
     /**
