@@ -32,7 +32,7 @@ function get_usable_tags() {
 }
 
 
-function qa_tag_review_call_openai($post_data, $is_category=null, $allow_new_tags=False) {
+function qa_tag_review_call_openai($post_data, $is_category=null, $allow_new_tags=False, $detect_spam=false) {
 	$apikey = qa_opt('openai_api_key');
 	$url = 'https://api.openai.com/v1/chat/completions';
 
@@ -64,6 +64,8 @@ function qa_tag_review_call_openai($post_data, $is_category=null, $allow_new_tag
 		$data["messages"][0]["content"] = "You are a helpful assistant who suggests the exact category tag for Q&A posts. Make sure that the chosen tag is exactly one from: $cat_tags_i. Do not include any preceding #";
 	
 		$data["messages"][1]["content"] = "Question Text: $content";
+	} elseif ($detect_spam) {
+		$data["messages"][0]["content"] .= " First decide whether the post is spam. Spam includes advertising, betting/casino/gambling promotion, SEO or backlink content, promotional articles or blog posts about products, services, clinics, companies or courses, and any text that is not a genuine question related to studying or exam preparation. If it is spam, reply with exactly SPAM and nothing else.";
 	}
 
 
@@ -89,6 +91,9 @@ function qa_tag_review_call_openai($post_data, $is_category=null, $allow_new_tag
 		$content = $response['choices'][0]['message']['content'] ?? null;
 		if ($content === null) {
 			return null;
+		}
+		if ($detect_spam && strtoupper(trim($content, " \t\n\r.")) === 'SPAM') {
+			return 'SPAM';
 		}
 		$tags = array_filter(array_map(function ($t) {
 			return trim(ltrim(trim($t), '#'));

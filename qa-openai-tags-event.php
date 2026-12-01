@@ -25,9 +25,15 @@ class openai_tags_event {
 	$post_data['title'] = $title;
 	$post_data['tags'] = $tags;
 	$post_data['content'] = $content;
-	$suggested = qa_tag_review_call_openai($post_data);
+	$suggested = qa_tag_review_call_openai($post_data, null, false, true);
 
-        if ($suggested) {
+        if ($suggested === 'SPAM') {
+            // kept (already rejected) only as a record of the AI's spam verdict
+            qa_db_query_sub(
+                'INSERT INTO ^tag_suggestions (postid, suggested_tags, status, created) VALUES (#, $, "rejected", NOW())',
+                $postid, '[AI: spam]'
+            );
+        } elseif ($suggested) {
             qa_db_query_sub(
                 'INSERT INTO ^tag_suggestions (postid, suggested_tags, created) VALUES (#, $, NOW())',
                 $postid, $suggested

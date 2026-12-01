@@ -18,7 +18,7 @@ class openai_tags_review_page
             array(
                 'title' => 'Tag Review',
                 'request' => 'tag-review',
-                'nav' => 'footer',
+                'nav' => 'F',
             ),
         );
     }
