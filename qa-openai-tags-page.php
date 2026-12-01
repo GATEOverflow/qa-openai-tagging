@@ -121,7 +121,7 @@ class openai_tags_review_page
         $baseSql = 'FROM ^tag_suggestions a
              JOIN (SELECT postid, MAX(id) AS id, COUNT(*) AS n FROM ^tag_suggestions WHERE status IS NULL GROUP BY postid) c ON c.id = a.id
              JOIN ^posts b ON b.postid = a.postid
-             WHERE 1' . $where;
+             WHERE b.type = \'Q\'' . $where;
         $total = (int)qa_db_read_one_value(qa_db_query_sub('SELECT COUNT(*) ' . $baseSql, ...$args));
         $results = qa_db_read_all_assoc(qa_db_query_sub(
             'SELECT a.id, a.suggested_tags, b.title, b.tags, a.postid, c.n ' . $baseSql . ' ORDER BY a.created DESC LIMIT #,#',
