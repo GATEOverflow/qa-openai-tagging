@@ -153,15 +153,19 @@ html[data-theme="dark"] .tr-wrap{--tr-text:#e0e0e0;--tr-muted:#9e9e9e;--tr-borde
 .tr-btn-all{background:#28a745;border-color:#28a745;color:#fff}
 .tr-btn-no{border-color:#dc3545;color:#dc3545}
 .tr-btn.on{background:var(--tr-head);font-weight:600}
+.tr-ac{position:absolute;z-index:1000;min-width:220px;max-height:260px;overflow:auto;background:var(--tr-input);border:1px solid var(--tr-border);border-radius:4px;box-shadow:0 4px 12px rgba(0,0,0,.15);font-size:12.5px}
+.tr-ac div{padding:5px 10px;cursor:pointer;color:var(--tr-text)}
+.tr-ac div.on,.tr-ac div:hover{background:var(--tr-head)}
+.tr-ac small{color:var(--tr-muted)}
 </style>';
 
-        $html .= '<div class="tr-wrap">';
+        $html .= '<div class="tr-wrap"' . (qa_load_module('page', 'Tag Hierarchy') ? ' data-ac="' . qa_path_html('tag-quick-search') . '"' : '') . '>';
 
         // Filters
         $html .= '<form method="get" action="' . qa_path_html('tag-review') . '" class="tr-bar">';
         $html .= '<a class="tr-btn' . (!$filter && $tagFilter === '' ? ' on' : '') . '" href="' . qa_path_html('tag-review') . '">All</a>';
         $html .= '<a class="tr-btn' . ($filter ? ' on' : '') . '" href="' . qa_path_html('tag-review', ['filter' => 'untagged']) . '">No tags</a>';
-        $html .= '<input type="text" name="tag" value="' . qa_html($tagFilter) . '" placeholder="Has tag, e.g. cat2024" style="width:200px">';
+        $html .= '<input type="text" name="tag" value="' . qa_html($tagFilter) . '" placeholder="Has tag, e.g. cat2024" style="width:200px" autocomplete="off" data-tag-ac="single">';
         $html .= '<button type="submit" class="tr-btn">Filter</button>';
         $html .= '<span class="tr-muted">' . $total . ' question(s) with pending suggestions'
             . ($total > $pageSize ? ' &middot; showing ' . ($start + 1) . '&ndash;' . min($total, $start + $pageSize) : '') . '</span>';
@@ -217,7 +221,7 @@ html[data-theme="dark"] .tr-wrap{--tr-text:#e0e0e0;--tr-muted:#9e9e9e;--tr-borde
                 . '<td><a href="' . qa_q_path_html($postid, $row['title']) . '" target="_blank">' . $postid . '</a></td>'
                 . '<td><div class="tr-title" title="' . qa_html($row['title']) . '">' . qa_html($row['title']) . '</div></td>'
                 . '<td>' . $chips . $older
-                . '<input type="text" name="tags[' . $id . ']" value="' . qa_html(implode(',', $sug)) . '" title="Tag list used by Apply edited">'
+                . '<input type="text" name="tags[' . $id . ']" value="' . qa_html(implode(',', $sug)) . '" title="Tag list used by Apply edited" autocomplete="off" data-tag-ac="list">'
                 . $buttons . '</td>'
                 . '</tr>';
         }
@@ -238,6 +242,96 @@ html[data-theme="dark"] .tr-wrap{--tr-text:#e0e0e0;--tr-muted:#9e9e9e;--tr-borde
             $html .= '</div>';
         }
         $html .= '<script>function trSel(){if(!document.querySelector(".tr-sel:checked")){alert("Select at least one row.");return false;}return true;}</script>';
+        $html .= <<<'JS'
+<script>
+(function () {
+	var wrap = document.querySelector('.tr-wrap[data-ac]');
+	if (!wrap) return;
+	var endpoint = wrap.getAttribute('data-ac');
+	var box = document.createElement('div');
+	box.className = 'tr-ac';
+	box.hidden = true;
+	wrap.appendChild(box);
+	var input = null, timer = null, seq = 0, active = -1;
+
+	function token(el) {
+		if (el.dataset.tagAc !== 'list') return el.value.trim();
+		var before = el.value.slice(0, el.selectionStart);
+		return before.slice(before.lastIndexOf(',') + 1).trim();
+	}
+	function close() { box.hidden = true; active = -1; }
+	function pick(word) {
+		if (input.dataset.tagAc === 'list') {
+			var pos = input.selectionStart, v = input.value;
+			var start = v.lastIndexOf(',', pos - 1) + 1, end = v.indexOf(',', pos);
+			if (end < 0) end = v.length;
+			var parts = v.slice(0, start).split(',').concat(v.slice(end + 1).split(',')).map(function (t) { return t.trim(); });
+			var head = v.slice(0, start), tail = end < v.length ? v.slice(end) : '';
+			if (parts.indexOf(word) >= 0) word = '';
+			input.value = head + word + tail;
+			var caret = (head + word).length;
+			input.setSelectionRange(caret, caret);
+		} else {
+			input.value = word;
+		}
+		close();
+		input.focus();
+	}
+	function show(items) {
+		box.replaceChildren();
+		items.forEach(function (it) {
+			var d = document.createElement('div');
+			d.textContent = it.word + ' ';
+			var s = document.createElement('small');
+			s.textContent = '(' + it.count + ')';
+			d.appendChild(s);
+			d.addEventListener('mousedown', function (e) { e.preventDefault(); pick(it.word); });
+			box.appendChild(d);
+		});
+		if (!items.length) return close();
+		var r = input.getBoundingClientRect(), w = wrap.getBoundingClientRect();
+		box.style.left = (r.left - w.left) + 'px';
+		box.style.top = (r.bottom - w.top + 2) + 'px';
+		box.style.width = Math.max(220, r.width) + 'px';
+		box.hidden = false;
+		active = -1;
+	}
+	wrap.style.position = 'relative';
+	wrap.addEventListener('input', function (e) {
+		if (!e.target.dataset || !e.target.dataset.tagAc) return;
+		input = e.target;
+		clearTimeout(timer);
+		var q = token(input);
+		if (q.length < 2) return close();
+		timer = setTimeout(function () {
+			var n = ++seq, url = new URL(endpoint, location.href);
+			url.searchParams.set('q', q);
+			fetch(url, { headers: { Accept: 'application/json' } })
+				.then(function (r) { return r.ok ? r.json() : []; })
+				.then(function (items) { if (n === seq) show(items.slice(0, 12)); })
+				.catch(close);
+		}, 200);
+	});
+	wrap.addEventListener('keydown', function (e) {
+		if (box.hidden || e.target !== input) return;
+		var opts = box.children;
+		if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+			e.preventDefault();
+			if (active >= 0) opts[active].classList.remove('on');
+			active = active < 0 ? (e.key === 'ArrowDown' ? 0 : opts.length - 1)
+				: (active + (e.key === 'ArrowDown' ? 1 : opts.length - 1)) % opts.length;
+			opts[active].classList.add('on');
+		} else if ((e.key === 'Enter' || e.key === 'Tab') && active >= 0) {
+			e.preventDefault();
+			opts[active].dispatchEvent(new Event('mousedown'));
+		} else if (e.key === 'Escape') {
+			close();
+		}
+	});
+	wrap.addEventListener('focusout', function () { setTimeout(close, 150); });
+})();
+</script>
+JS;
         $html .= '</div>';
 
         $content['custom'] = $html;
