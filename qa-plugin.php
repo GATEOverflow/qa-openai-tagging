@@ -86,7 +86,14 @@ function qa_tag_review_call_openai($post_data, $is_category=null, $allow_new_tag
 	//print_r($result);
 	if ($result !== false) {
 		$response = json_decode($result, true);
-		return $response['choices'][0]['message']['content'] ?? null;
+		$content = $response['choices'][0]['message']['content'] ?? null;
+		if ($content === null) {
+			return null;
+		}
+		$tags = array_filter(array_map(function ($t) {
+			return trim(ltrim(trim($t), '#'));
+		}, explode(',', $content)), 'strlen');
+		return implode(',', array_unique($tags));
 	}
 
 	return null;
