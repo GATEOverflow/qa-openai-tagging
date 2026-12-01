@@ -39,8 +39,12 @@ function get_usable_tags() {
 
 
 function qa_tag_review_call_openai($post_data, $is_category=null, $allow_new_tags=False, $detect_spam=false) {
-	$apikey = qa_opt('openai_api_key');
-	$url = 'https://api.openai.com/v1/chat/completions';
+	$apikey = qa_opt('openai_gemini_api_key');
+	if (empty($apikey) && QA_MYSQL_TABLE_PREFIX !== 'qa_') {
+		// network sites share the main site's key
+		$apikey = qa_db_read_one_value(qa_db_query_raw("SELECT content FROM qa_options WHERE title='openai_gemini_api_key'"), true);
+	}
+	$url = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=' . urlencode((string)$apikey);
 
 	$title = @$post_data['title'];
 	$tags = @$post_data['tags'];
@@ -78,27 +82,28 @@ function qa_tag_review_call_openai($post_data, $is_category=null, $allow_new_tag
 
 
 	$options = [
-
 		'http' => [
 			'method' => 'POST',
-			'header' => [
-				"Content-Type: application/json",
-				"Authorization: Bearer $apikey"
-			],
-			'content' => json_encode($data),
-			'timeout' => 20
+			'header' => ["Content-Type: application/json"],
+			'content' => json_encode([
+				'systemInstruction' => ['parts' => [['text' => $data['messages'][0]['content']]]],
+				'contents' => [['role' => 'user', 'parts' => [['text' => $data['messages'][1]['content']]]]],
+				'generationConfig' => ['temperature' => 0.2, 'thinkingConfig' => ['thinkingBudget' => 0]],
+			]),
+			'timeout' => 30,
+			'ignore_errors' => true,
 		]
 	];
 
 	$context = stream_context_create($options);
-	$result = file_get_contents($url, false, $context);
-	//print_r($result);
+	$result = $apikey ? @file_get_contents($url, false, $context) : false;
 	if ($result !== false) {
 		$response = json_decode($result, true);
-		$content = $response['choices'][0]['message']['content'] ?? null;
+		$content = $response['candidates'][0]['content']['parts'][0]['text'] ?? null;
 		if ($content === null) {
 			return null;
 		}
+		$content = preg_replace('/^\s*(suggested\s+)?tags?\s*:\s*/i', '', trim($content));
 		if ($detect_spam && strtoupper(trim($content, " \t\n\r.")) === 'SPAM') {
 			return 'SPAM';
 		}

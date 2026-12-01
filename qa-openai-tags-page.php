@@ -25,7 +25,16 @@ class openai_tags_review_page
 
     private static function splitTags($s)
     {
-        return qa_tag_review_normalize(explode(',', (string)$s));
+        $s = preg_replace('/^\s*(suggested\s+)?tags?\s*:\s*/i', '', (string)$s);
+        return qa_tag_review_normalize(explode(',', $s));
+    }
+
+    /** Tags a suggestion would add; exam/paper tags are never added by review. */
+    private static function addedTags(array $cur, array $sug)
+    {
+        return array_values(array_filter(array_diff($sug, $cur), function ($t) {
+            return !qa_tag_review_is_exam_tag($t);
+        }));
     }
 
     /**
@@ -75,7 +84,7 @@ class openai_tags_review_page
 
         if ($action === 'norem') {
             // drop the removals from the suggestion; additions stay pending
-            $kept = array_values(array_unique(array_merge($cur, array_diff($sug, $cur))));
+            $kept = array_values(array_unique(array_merge($cur, self::addedTags($cur, $sug))));
             if (!array_diff($kept, $cur)) {
                 qa_db_query_sub('UPDATE ^tag_suggestions SET status="rejected" WHERE id=#', $id);
             } else {
@@ -85,7 +94,9 @@ class openai_tags_review_page
         }
 
         if ($action === 'add') {
-            $new = array_values(array_unique(array_merge($cur, array_diff($sug, $cur))));
+            $new = array_values(array_unique(array_merge($cur, self::addedTags($cur, $sug))));
+            // removals are opt-in, so approving the additions completes the suggestion
+            $sug = $new;
         } elseif ($action === 'remove') {
             $new = array_values(array_intersect($cur, $sug));
         } elseif ($action === 'all') {
@@ -121,7 +132,8 @@ class openai_tags_review_page
         $tagFilter = $filter ? '' : trim((string)qa_get('tag'));
         $start = max(0, (int)qa_get('start'));
         $pageSize = 50;
-        $params = array_filter(['filter' => $filter, 'tag' => $tagFilter, 'start' => $start ?: null]);
+        $showRemovals = qa_get('removals') === '1';
+        $params = array_filter(['filter' => $filter, 'tag' => $tagFilter, 'removals' => $showRemovals ? '1' : null, 'start' => $start ?: null]);
 
         if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             if (!qa_check_form_security_code('tag-review', qa_post_text('code'))) {
@@ -146,13 +158,18 @@ class openai_tags_review_page
             qa_redirect('tag-review', array_diff_key($params, ['start' => 1]) + ($start ? ['start' => $start] : []));
         }
 
-        // Latest pending suggestion per question
+        // Latest pending suggestion per question, keeping only rows with something to review in this mode
         [$baseSql, $args] = $this->filterSql($filter, $tagFilter);
-        $total = (int)qa_db_read_one_value(qa_db_query_sub('SELECT COUNT(*) ' . $baseSql, ...$args));
-        $results = qa_db_read_all_assoc(qa_db_query_sub(
-            'SELECT a.id, a.suggested_tags, b.title, b.tags, a.postid, c.n ' . $baseSql . ' ORDER BY a.created DESC LIMIT #,#',
-            ...array_merge($args, [$start, $pageSize])
+        $all = qa_db_read_all_assoc(qa_db_query_sub(
+            'SELECT a.id, a.suggested_tags, b.title, b.tags, a.postid, c.n ' . $baseSql . ' ORDER BY a.created DESC', ...$args
         ));
+        $all = array_values(array_filter($all, function ($row) use ($showRemovals) {
+            $cur = self::splitTags($row['tags']);
+            $sug = self::splitTags($row['suggested_tags']);
+            return self::addedTags($cur, $sug) || ($showRemovals && array_diff($cur, $sug));
+        }));
+        $total = count($all);
+        $results = array_slice($all, $start, $pageSize);
 
         $html = '<style>
 .tr-wrap{--tr-text:#212121;--tr-muted:#757575;--tr-border:#e0e0e0;--tr-head:#f5f5f5;--tr-hover:#fafafa;--tr-link:#1565c0;--tr-input:#fff;--tr-chip:#eeeeee;--tr-add:#1b5e20;--tr-add-bg:#e8f5e9;--tr-del:#b71c1c;--tr-del-bg:#ffebee;--tr-new:#e65100;--tr-new-bg:#fff3e0;color:var(--tr-text)}
@@ -195,6 +212,9 @@ html[data-theme="dark"] .tr-wrap{--tr-text:#e0e0e0;--tr-muted:#9e9e9e;--tr-borde
         $html .= '<a class="tr-btn' . ($filter ? ' on' : '') . '" href="' . qa_path_html('tag-review', ['filter' => 'untagged']) . '">No tags</a>';
         $html .= '<input type="text" name="tag" value="' . qa_html($tagFilter) . '" placeholder="Has tag, e.g. cat2024" style="width:200px" autocomplete="off" data-tag-ac="single">';
         $html .= '<button type="submit" class="tr-btn">Filter</button>';
+        $toggleParams = array_diff_key($params, ['start' => 1, 'removals' => 1]) + ($showRemovals ? [] : ['removals' => '1']);
+        $html .= '<a class="tr-btn' . ($showRemovals ? ' on' : '') . '" href="' . qa_path_html('tag-review', $toggleParams) . '" title="AI suggestions often omit existing tags; removals are hidden unless shown here">'
+            . ($showRemovals ? 'Hide removals' : 'Show removals') . '</a>';
         $html .= '<span class="tr-muted">' . $total . ' question(s) with pending suggestions'
             . ($total > $pageSize ? ' &middot; showing ' . ($start + 1) . '&ndash;' . min($total, $start + $pageSize) : '') . '</span>';
         $html .= '<span class="tr-muted"><span class="tr-chip tr-add">added</span><span class="tr-chip tr-new" title="Tag not used on this site yet">tag</span><span class="tr-chip tr-del">removed</span><span class="tr-chip tr-same">unchanged</span></span>';
@@ -206,12 +226,17 @@ html[data-theme="dark"] .tr-wrap{--tr-text:#e0e0e0;--tr-muted:#9e9e9e;--tr-borde
         // Bulk actions
         $html .= '<div class="tr-bar"><span>Selected:</span>'
             . '<button type="submit" name="bulk" value="add" class="tr-btn tr-btn-add" onclick="return trSel()">Approve additions</button>'
-            . '<button type="submit" name="bulk" value="remove" class="tr-btn tr-btn-del" onclick="return trSel()">Approve removals</button>'
-            . '<button type="submit" name="bulk" value="norem" class="tr-btn" onclick="return trSel()" title="Discard the removals, keep the additions pending">Reject removals</button>'
-            . '<button type="submit" name="bulk" value="all" class="tr-btn tr-btn-all" onclick="return trSel()">Approve all</button>'
+            . ($showRemovals
+                ? '<button type="submit" name="bulk" value="remove" class="tr-btn tr-btn-del" onclick="return trSel()">Approve removals</button>'
+                    . '<button type="submit" name="bulk" value="norem" class="tr-btn" onclick="return trSel()" title="Discard the removals, keep the additions pending">Reject removals</button>'
+                    . '<button type="submit" name="bulk" value="all" class="tr-btn tr-btn-all" onclick="return trSel()">Approve all</button>'
+                : '')
             . '<button type="submit" name="bulk" value="reject" class="tr-btn tr-btn-no" onclick="return trSel()">Reject</button>'
-            . '<span class="tr-muted" style="margin-left:auto">All ' . $total . ' in this view:</span>'
-            . '<button type="submit" name="norem_all" value="1" class="tr-btn" onclick="return confirm(\'Discard all tag removals in the ' . $total . ' pending suggestion(s) of this view? Additions stay pending.\')">Reject all removals</button></div>';
+            . ($showRemovals
+                ? '<span class="tr-muted" style="margin-left:auto">All ' . $total . ' in this view:</span>'
+                    . '<button type="submit" name="norem_all" value="1" class="tr-btn" onclick="return confirm(\'Discard all tag removals in the ' . $total . ' pending suggestion(s) of this view? Additions stay pending.\')">Reject all removals</button>'
+                : '')
+            . '</div>';
 
         $html .= '<table class="tr-table">';
         $html .= '<tr><th class="tr-col-sel"><input type="checkbox" title="Select all on this page" onclick="document.querySelectorAll(\'.tr-sel\').forEach(function(c){c.checked=this.checked},this)"></th>'
@@ -231,11 +256,12 @@ html[data-theme="dark"] .tr-wrap{--tr-text:#e0e0e0;--tr-muted:#9e9e9e;--tr-borde
             $postid = (int)$row['postid'];
             $cur = self::splitTags($row['tags']);
             $sug = self::splitTags($row['suggested_tags']);
-            $added = array_diff($sug, $cur);
-            $removed = array_diff($cur, $sug);
+            $added = self::addedTags($cur, $sug);
+            $removed = $showRemovals ? array_diff($cur, $sug) : [];
 
             $chips = '';
-            foreach ($sug as $t) {
+            foreach ($showRemovals ? $sug : array_merge($cur, $added) as $t) {
+                if (!in_array($t, $cur, true) && !in_array($t, $added, true)) continue;
                 $cls = in_array($t, $cur, true) ? 'tr-same' : (isset($existingWords[$t]) ? 'tr-add' : 'tr-new');
                 $chips .= '<span class="tr-chip ' . $cls . '"' . ($cls === 'tr-new' ? ' title="Tag not used on this site yet"' : '') . '>' . qa_html($t) . '</span>';
             }
@@ -263,7 +289,7 @@ html[data-theme="dark"] .tr-wrap{--tr-text:#e0e0e0;--tr-muted:#9e9e9e;--tr-borde
                 . '<td><a href="' . qa_q_path_html($postid, $row['title']) . '" target="_blank">' . $postid . '</a></td>'
                 . '<td><div class="tr-title" title="' . qa_html($row['title']) . '">' . qa_html($row['title']) . '</div></td>'
                 . '<td>' . $chips . $older
-                . '<input type="text" name="tags[' . $id . ']" value="' . qa_html(implode(',', $sug)) . '" title="Tag list used by Apply edited" autocomplete="off" data-tag-ac="list">'
+                . '<input type="text" name="tags[' . $id . ']" value="' . qa_html(implode(',', $showRemovals ? array_values(array_unique(array_merge(array_intersect($sug, $cur), $added))) : array_merge($cur, $added))) . '" title="Tag list used by Apply edited" autocomplete="off" data-tag-ac="list">'
                 . $buttons . '</td>'
                 . '</tr>';
         }
