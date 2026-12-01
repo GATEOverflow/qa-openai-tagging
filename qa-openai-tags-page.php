@@ -37,6 +37,14 @@ class openai_tags_review_page
         }));
     }
 
+    /** The subset of $tags already used on this site, as a lookup set. */
+    private static function existingWords(array $tags)
+    {
+        return $tags ? array_flip(qa_db_read_all_values(qa_db_query_sub(
+            'SELECT word FROM ^words WHERE tagcount > 0 AND word IN ($)', array_values(array_unique($tags))
+        ))) : [];
+    }
+
     /**
      * Applies one decision to a suggestion. 'add' / 'remove' apply part of the change and keep the
      * suggestion pending while the rest is undecided; 'all' applies the (edited) tag list; 'reject' closes it.
@@ -58,13 +66,42 @@ class openai_tags_review_page
         return [$sql, $args];
     }
 
+    /**
+     * Approves or rejects one suggested tag for one suggestion. The suggestion closes once none of its additions are left.
+     */
+    private function tagDecision($id, $tag, $approve)
+    {
+        $row = qa_db_read_one_assoc(qa_db_query_sub(
+            'SELECT a.id, a.postid, a.suggested_tags, b.tags FROM ^tag_suggestions a JOIN ^posts b ON b.postid = a.postid WHERE a.id = # AND a.status IS NULL',
+            $id
+        ), true);
+        if (!$row) {
+            return;
+        }
+        $cur = self::splitTags($row['tags']);
+        $sug = self::splitTags($row['suggested_tags']);
+        if (!in_array($tag, self::addedTags($cur, $sug), true)) {
+            return;
+        }
+        if ($approve) {
+            $cur[] = $tag;
+            qa_post_set_content((int)$row['postid'], null, null, null, $cur, null, null, qa_get_logged_in_userid());
+        } else {
+            $sug = array_values(array_diff($sug, [$tag]));
+            qa_db_query_sub('UPDATE ^tag_suggestions SET suggested_tags=$ WHERE id=#', implode(',', $sug), $id);
+        }
+        if (!self::addedTags($cur, $sug)) {
+            qa_db_query_sub('UPDATE ^tag_suggestions SET status=$ WHERE id=#', $approve ? 'approved' : 'rejected', $id);
+        }
+    }
+
     private function pendingIds($filter, $tagFilter)
     {
         [$sql, $args] = $this->filterSql($filter, $tagFilter);
         return qa_db_read_all_values(qa_db_query_sub('SELECT a.id ' . $sql, ...$args));
     }
 
-    private function applyAction($id, $action, $editedTags = null)
+    private function applyAction($id, $action, $editedTags = null, $skipNew = false)
     {
         $row = qa_db_read_one_assoc(qa_db_query_sub(
             'SELECT a.id, a.postid, a.suggested_tags, b.tags FROM ^tag_suggestions a JOIN ^posts b ON b.postid = a.postid WHERE a.id = # AND a.status IS NULL',
@@ -94,9 +131,11 @@ class openai_tags_review_page
         }
 
         if ($action === 'add') {
-            $new = array_values(array_unique(array_merge($cur, self::addedTags($cur, $sug))));
-            // removals are opt-in, so approving the additions completes the suggestion
-            $sug = $new;
+            $added = self::addedTags($cur, $sug);
+            $pendingNew = $skipNew ? array_diff_key(array_flip($added), self::existingWords($added)) : [];
+            $new = array_values(array_unique(array_merge($cur, array_diff($added, array_keys($pendingNew)))));
+            // removals are opt-in, so approving the additions completes the suggestion unless new tags were held back
+            $sug = array_merge($new, array_keys($pendingNew));
         } elseif ($action === 'remove') {
             $new = array_values(array_intersect($cur, $sug));
         } elseif ($action === 'all') {
@@ -116,6 +155,70 @@ class openai_tags_review_page
         }
     }
 
+    private function renderTagView(array $rows, $focus, array $params)
+    {
+        // suggested tag => rows that would get it
+        $byTag = [];
+        foreach ($rows as $row) {
+            $cur = self::splitTags($row['tags']);
+            foreach (self::addedTags($cur, self::splitTags($row['suggested_tags'])) as $t) {
+                $byTag[$t][] = $row;
+            }
+        }
+        uksort($byTag, function ($a, $b) use ($byTag) {
+            return count($byTag[$b]) <=> count($byTag[$a]) ?: strcmp($a, $b);
+        });
+        $existing = $byTag ? array_flip(qa_db_read_all_values(qa_db_query_sub(
+            'SELECT word FROM ^words WHERE tagcount > 0 AND word IN ($)', array_keys($byTag)
+        ))) : [];
+        $code = '<input type="hidden" name="code" value="' . qa_html(qa_get_form_security_code('tag-review')) . '">';
+        $listParams = array_diff_key($params, ['focus' => 1, 'start' => 1]);
+        $chip = function ($t) use ($existing) {
+            return '<span class="tr-chip ' . (isset($existing[$t]) ? 'tr-add' : 'tr-new') . '">' . qa_html($t) . '</span>';
+        };
+
+        if ($focus !== '' && isset($byTag[$focus])) {
+            $items = $byTag[$focus];
+            $html = '<div class="tr-bar"><a class="tr-btn" href="' . qa_path_html('tag-review', $listParams) . '">&larr; All tags</a>'
+                . $chip($focus) . '<span class="tr-muted">suggested for ' . count($items) . ' question(s)</span></div>';
+            $html .= '<form method="post" action="' . qa_path_html('tag-review', $params) . '">' . $code
+                . '<input type="hidden" name="tagname" value="' . qa_html($focus) . '">'
+                . '<div class="tr-bar"><span>Selected:</span>'
+                . '<button type="submit" name="tagact" value="approve" class="tr-btn tr-btn-add" onclick="return trSel()">Add tag</button>'
+                . '<button type="submit" name="tagact" value="reject" class="tr-btn tr-btn-no" onclick="return trSel()">Reject tag</button></div>';
+            $html .= '<table class="tr-table"><tr><th class="tr-col-sel"><input type="checkbox" checked title="Select all" onclick="document.querySelectorAll(\'.tr-sel\').forEach(function(c){c.checked=this.checked},this)"></th>'
+                . '<th class="tr-col-id">Post</th><th>Title</th><th style="width:35%">Current tags</th></tr>';
+            foreach ($items as $row) {
+                $html .= '<tr><td><input type="checkbox" class="tr-sel" name="sel[]" value="' . (int)$row['id'] . '" checked></td>'
+                    . '<td><a href="' . qa_q_path_html((int)$row['postid'], $row['title']) . '" target="_blank">' . (int)$row['postid'] . '</a></td>'
+                    . '<td><div class="tr-title">' . qa_html($row['title']) . '</div></td>'
+                    . '<td class="tr-muted">' . qa_html(implode(', ', self::splitTags($row['tags']))) . '</td></tr>';
+            }
+            return $html . '</table></form>';
+        }
+
+        $html = '<p class="tr-muted">' . count($byTag) . ' suggested tag(s) across ' . count($rows) . ' question(s). '
+            . 'Approving or rejecting a tag here only decides that tag; a question\'s suggestion closes once nothing is left to add.</p>';
+        $html .= '<table class="tr-table"><tr><th>Tag</th><th style="width:90px">Questions</th><th style="width:330px">Action</th></tr>';
+        foreach (array_slice($byTag, 0, 300, true) as $t => $items) {
+            $ids = implode(',', array_map(function ($r) { return (int)$r['id']; }, $items));
+            $n = count($items);
+            $html .= '<tr><td><a href="' . qa_path_html('tag-review', $listParams + ['focus' => $t]) . '">' . $chip($t) . '</a></td>'
+                . '<td>' . $n . '</td>'
+                . '<td><form method="post" action="' . qa_path_html('tag-review', $params) . '" style="display:inline">' . $code
+                . '<input type="hidden" name="tagname" value="' . qa_html($t) . '"><input type="hidden" name="tagids" value="' . $ids . '">'
+                . '<input type="hidden" name="tagall" value="1">'
+                . '<button type="submit" name="tagact" value="approve" class="tr-btn tr-btn-add" onclick="return confirm(' . qa_html(json_encode("Add \"$t\" to all $n question(s)?")) . ')">Add to all ' . $n . '</button>'
+                . '<button type="submit" name="tagact" value="reject" class="tr-btn tr-btn-no" onclick="return confirm(' . qa_html(json_encode("Reject \"$t\" for all $n question(s)?")) . ')">Reject for all</button>'
+                . '<a class="tr-btn" href="' . qa_path_html('tag-review', $listParams + ['focus' => $t]) . '">Review</a>'
+                . '</form></td></tr>';
+        }
+        if (!$byTag) {
+            $html .= '<tr><td colspan="3" class="tr-muted">No pending tag additions.</td></tr>';
+        }
+        return $html . '</table>';
+    }
+
     public function process_request($request)
     {
         if (qa_get_logged_in_level() < QA_USER_LEVEL_ADMIN) {
@@ -133,7 +236,14 @@ class openai_tags_review_page
         $start = max(0, (int)qa_get('start'));
         $pageSize = 50;
         $showRemovals = qa_get('removals') === '1';
-        $params = array_filter(['filter' => $filter, 'tag' => $tagFilter, 'removals' => $showRemovals ? '1' : null, 'start' => $start ?: null]);
+        $view = qa_get('view') === 'tags' ? 'tags' : '';
+        $focus = $view ? trim((string)qa_get('focus')) : '';
+        if ($view) {
+            $showRemovals = false;
+        }
+        $noNew = qa_get('nonew') === '1';
+        $params = array_filter(['filter' => $filter, 'tag' => $tagFilter, 'view' => $view ?: null, 'focus' => $focus !== '' ? $focus : null,
+            'removals' => $showRemovals ? '1' : null, 'nonew' => $noNew ? '1' : null, 'start' => $start ?: null]);
 
         if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             if (!qa_check_form_security_code('tag-review', qa_post_text('code'))) {
@@ -144,15 +254,20 @@ class openai_tags_review_page
             $rowAction = (array)($_POST['act'] ?? []);
             if ($rowAction) {
                 $id = (int)key($rowAction);
-                $this->applyAction($id, (string)current($rowAction), isset($edited[$id]) ? (string)$edited[$id] : null);
+                $this->applyAction($id, (string)current($rowAction), isset($edited[$id]) ? (string)$edited[$id] : null, $noNew);
             } elseif (in_array($bulk = qa_post_text('bulk'), ['add', 'remove', 'all', 'reject', 'norem'], true)) {
                 foreach ((array)($_POST['sel'] ?? []) as $id) {
                     $id = (int)$id;
-                    $this->applyAction($id, $bulk, isset($edited[$id]) ? (string)$edited[$id] : null);
+                    $this->applyAction($id, $bulk, isset($edited[$id]) ? (string)$edited[$id] : null, $noNew);
                 }
             } elseif (qa_post_text('norem_all')) {
                 foreach ($this->pendingIds($filter, $tagFilter) as $id) {
                     $this->applyAction((int)$id, 'norem');
+                }
+            } elseif (in_array($tagAct = qa_post_text('tagact'), ['approve', 'reject'], true) && ($tagName = trim((string)qa_post_text('tagname'))) !== '') {
+                $ids = qa_post_text('tagall') ? explode(',', (string)qa_post_text('tagids')) : (array)($_POST['sel'] ?? []);
+                foreach ($ids as $id) {
+                    $this->tagDecision((int)$id, $tagName, $tagAct === 'approve');
                 }
             }
             qa_redirect('tag-review', array_diff_key($params, ['start' => 1]) + ($start ? ['start' => $start] : []));
@@ -163,6 +278,20 @@ class openai_tags_review_page
         $all = qa_db_read_all_assoc(qa_db_query_sub(
             'SELECT a.id, a.suggested_tags, b.title, b.tags, a.postid, c.n ' . $baseSql . ' ORDER BY a.created DESC', ...$args
         ));
+        if ($noNew) {
+            $sugAll = [];
+            foreach ($all as $row) {
+                $sugAll = array_merge($sugAll, self::addedTags(self::splitTags($row['tags']), self::splitTags($row['suggested_tags'])));
+            }
+            $known = self::existingWords($sugAll);
+            foreach ($all as &$row) {
+                $cur = self::splitTags($row['tags']);
+                $row['suggested_tags'] = implode(',', array_filter(self::splitTags($row['suggested_tags']), function ($t) use ($cur, $known) {
+                    return in_array($t, $cur, true) || isset($known[$t]);
+                }));
+            }
+            unset($row);
+        }
         $all = array_values(array_filter($all, function ($row) use ($showRemovals) {
             $cur = self::splitTags($row['tags']);
             $sug = self::splitTags($row['suggested_tags']);
@@ -213,13 +342,24 @@ html[data-theme="dark"] .tr-wrap{--tr-text:#e0e0e0;--tr-muted:#9e9e9e;--tr-borde
         $html .= '<input type="text" name="tag" value="' . qa_html($tagFilter) . '" placeholder="Has tag, e.g. cat2024" style="width:200px" autocomplete="off" data-tag-ac="single">';
         $html .= '<button type="submit" class="tr-btn">Filter</button>';
         $toggleParams = array_diff_key($params, ['start' => 1, 'removals' => 1]) + ($showRemovals ? [] : ['removals' => '1']);
-        $html .= '<a class="tr-btn' . ($showRemovals ? ' on' : '') . '" href="' . qa_path_html('tag-review', $toggleParams) . '" title="AI suggestions often omit existing tags; removals are hidden unless shown here">'
-            . ($showRemovals ? 'Hide removals' : 'Show removals') . '</a>';
+        $viewParams = array_diff_key($params, ['start' => 1, 'view' => 1, 'focus' => 1, 'removals' => 1]);
+        $html .= '<a class="tr-btn' . (!$view ? ' on' : '') . '" href="' . qa_path_html('tag-review', $viewParams) . '">By question</a>'
+            . '<a class="tr-btn' . ($view ? ' on' : '') . '" href="' . qa_path_html('tag-review', $viewParams + ['view' => 'tags']) . '">By tag</a>';
+        $newParams = array_diff_key($params, ['start' => 1, 'nonew' => 1, 'focus' => 1]) + ($noNew ? [] : ['nonew' => '1']);
+        $html .= '<a class="tr-btn' . ($noNew ? ' on' : '') . '" href="' . qa_path_html('tag-review', $newParams) . '" title="Hide suggested tags not yet used on this site">'
+            . ($noNew ? 'Show new tags' : 'Hide new tags') . '</a>';
+        if (!$view) {
+            $html .= '<a class="tr-btn' . ($showRemovals ? ' on' : '') . '" href="' . qa_path_html('tag-review', $toggleParams) . '" title="AI suggestions often omit existing tags; removals are hidden unless shown here">'
+                . ($showRemovals ? 'Hide removals' : 'Show removals') . '</a>';
+        }
         $html .= '<span class="tr-muted">' . $total . ' question(s) with pending suggestions'
             . ($total > $pageSize ? ' &middot; showing ' . ($start + 1) . '&ndash;' . min($total, $start + $pageSize) : '') . '</span>';
         $html .= '<span class="tr-muted"><span class="tr-chip tr-add">added</span><span class="tr-chip tr-new" title="Tag not used on this site yet">tag</span><span class="tr-chip tr-del">removed</span><span class="tr-chip tr-same">unchanged</span></span>';
         $html .= '</form>';
 
+        if ($view) {
+            $html .= $this->renderTagView($all, $focus, $params);
+        } else {
         $html .= '<form method="post" action="' . qa_path_html('tag-review', $params) . '">';
         $html .= '<input type="hidden" name="code" value="' . qa_html(qa_get_form_security_code('tag-review')) . '">';
 
@@ -308,6 +448,7 @@ html[data-theme="dark"] .tr-wrap{--tr-text:#e0e0e0;--tr-muted:#9e9e9e;--tr-borde
                 $html .= '<a class="tr-btn" href="' . qa_path_html('tag-review', ['start' => $start + $pageSize] + $params) . '">Older &rarr;</a>';
             }
             $html .= '</div>';
+        }
         }
         $html .= '<script>function trSel(){if(!document.querySelector(".tr-sel:checked")){alert("Select at least one row.");return false;}return true;}</script>';
         $html .= <<<'JS'
