@@ -3,8 +3,8 @@
 class openai_tags_event {
 
     function process_event($event, $userid, $handle, $cookieid, $params) {
-        // hidden (spam), rejected or deleted questions don't need tag review
-        if (in_array($event, ['q_hide', 'q_reject', 'q_delete'], true)) {
+        // hidden (spam), rejected, closed or deleted questions don't need tag review
+        if (in_array($event, ['q_hide', 'q_reject', 'q_delete', 'q_close'], true)) {
             qa_db_query_sub('UPDATE ^tag_suggestions SET status="rejected" WHERE postid=# AND status IS NULL', (int)$params['postid']);
             return;
         }
@@ -15,9 +15,9 @@ class openai_tags_event {
 	$tags = $params['tags'];
 	if($tags && $tags!= '') return;
 
-	$query = "select title,content,tags,type from ^posts where postid = #";
+	$query = "select title,content,tags,type,closedbyid from ^posts where postid = #";
 	$result = qa_db_read_one_assoc(qa_db_query_sub($query, $postid), true);
-	if (!$result || $result['type'] !== 'Q' || trim((string)$result['tags']) !== '') return;
+	if (!$result || $result['type'] !== 'Q' || $result['closedbyid'] || trim((string)$result['tags']) !== '') return;
 	$title = $result['title'];
 	$content = $result['content'];
 	
